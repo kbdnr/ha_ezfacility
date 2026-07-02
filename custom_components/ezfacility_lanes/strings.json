@@ -1,0 +1,42 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to EZFacility",
+        "description": "Paste the values captured from tools/capture_session.py. This does not log you in \u2014 it reuses a session cookie you already created by logging in normally.",
+        "data": {
+          "base_url": "Portal base URL (e.g. https://yourgym.ezfacility.com)",
+          "cookie": "Session cookie string",
+          "client_id": "Client ID (from the capture output)",
+          "location_id": "Location ID (from the capture output)",
+          "lane_name_filter": "Text that identifies lap lane reservation types"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Session expired",
+        "description": "Your EZFacility session cookie is no longer valid. Re-run tools/capture_session.py, log in normally, and paste the new cookie value below.",
+        "data": {
+          "cookie": "New session cookie string"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "That cookie isn't valid or has expired. Re-run the capture tool and try again.",
+      "cannot_connect": "Couldn't reach the portal. Check the base URL."
+    },
+    "abort": {
+      "reauth_successful": "Session refreshed successfully."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "lookahead_days": "Days ahead to check",
+          "lane_name_filter": "Text that identifies lap lane reservation types",
+          "scan_interval_minutes": "Minutes between checks (min 5 \u2014 be polite to their server)"
+        }
+      }
+    }
+  }
+}
