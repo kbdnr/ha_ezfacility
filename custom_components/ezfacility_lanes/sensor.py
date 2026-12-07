@@ -1,50 +1,57 @@
 """Sensors for EZFacility lap lane openings."""
 from __future__ import annotations
 
-import collections
-import datetime as dt
-
 from homeassistant.components.sensor import SensorEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import EzFacilityConfigEntry
 from .const import DOMAIN, MAX_SLOTS_IN_ATTRIBUTES
 from .coordinator import EzFacilityCoordinator
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
-    coordinator: EzFacilityCoordinator = hass.data[DOMAIN][entry.entry_id]
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: EzFacilityConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    coordinator = entry.runtime_data
     async_add_entities(
         [
             EzFacilityOpeningsSensor(coordinator, entry),
-            EzFacilityMultiLaneSensor(coordinator, entry),
+            EzFacilitySharedLaneSensor(coordinator, entry),
         ]
     )
 
 
-def _device_info(entry: ConfigEntry) -> DeviceInfo:
-    return DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name="EZFacility Lap Lanes",
-        manufacturer="EZFacility (unofficial)",
-        model="Self-Service Portal Poller",
-    )
-
-
 class _BaseLaneSensor(CoordinatorEntity[EzFacilityCoordinator], SensorEntity):
-    def __init__(self, coordinator: EzFacilityCoordinator, entry: ConfigEntry) -> None:
+    _attr_icon = "mdi:pool"
+
+    def __init__(self, coordinator: EzFacilityCoordinator, entry: EzFacilityConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
-        self._attr_device_info = _device_info(entry)
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name="EZFacility Lap Lanes",
+            manufacturer="EZFacility (unofficial)",
+            model="Public schedule poller",
+            entry_type=DeviceEntryType.SERVICE,
+            configuration_url=coordinator.client.sessions_url,
+        )
+
+    def _common_attributes(self) -> dict:
+        return {
+            # open this to log in and book -- the portal has no per-slot links
+            "booking_url": self.coordinator.client.sessions_url,
+            "last_updated": self.coordinator.data.last_success.isoformat(),
+        }
 
 
 class EzFacilityOpeningsSensor(_BaseLaneSensor):
     """Total number of bookable lap-lane slots in the lookahead window."""
 
     _attr_name = "Lap Lane Openings"
-    _attr_icon = "mdi:pool"
 
     def __init__(self, coordinator, entry) -> None:
         super().__init__(coordinator, entry)
@@ -52,71 +59,39 @@ class EzFacilityOpeningsSensor(_BaseLaneSensor):
 
     @property
     def native_value(self):
-        if not self.coordinator.data:
-            return None
         return len(self.coordinator.data.bookable_slots)
 
     @property
     def extra_state_attributes(self):
-        data = self.coordinator.data
-        if not data:
-            return {}
-        slots = sorted(data.bookable_slots, key=lambda s: s.start)[:MAX_SLOTS_IN_ATTRIBUTES]
+        slots = self.coordinator.data.bookable_slots[:MAX_SLOTS_IN_ATTRIBUTES]
         return {
-            "session_valid": data.auth_ok,
-            "last_updated": data.last_success.isoformat(),
+            **self._common_attributes(),
             "upcoming_slots": [s.as_dict() for s in slots],
         }
 
 
-class EzFacilityMultiLaneSensor(_BaseLaneSensor):
-    """Time slots where more than one lane is open at once.
+class EzFacilitySharedLaneSensor(_BaseLaneSensor):
+    """Lane slots with room for the whole party in the *same* lane.
 
-    Useful for "swim together" planning: groups bookable slots by start
-    time and reports how many distinct lanes have an opening then, plus
-    total spare capacity across those lanes.
+    For "swim together" planning: a lane with class size 2 and nobody
+    booked can be shared; two lanes with one spot each can't.
     """
 
-    _attr_name = "Lap Lane Multi-Lane Openings"
-    _attr_icon = "mdi:pool"
+    _attr_name = "Lap Lane Shared Openings"
 
     def __init__(self, coordinator, entry) -> None:
         super().__init__(coordinator, entry)
-        self._attr_unique_id = f"{entry.entry_id}_multi_lane_openings"
-
-    def _grouped(self):
-        data = self.coordinator.data
-        if not data:
-            return []
-        groups: dict[tuple[dt.datetime, dt.datetime], list] = collections.defaultdict(list)
-        for slot in data.bookable_slots:
-            groups[(slot.start, slot.end)].append(slot)
-        results = []
-        for (start, end), slots in groups.items():
-            if len(slots) < 2:
-                continue
-            results.append(
-                {
-                    "start": start.isoformat(),
-                    "end": end.isoformat(),
-                    "lanes_open": len(slots),
-                    "total_spots_left": sum(s.spots_left for s in slots),
-                    "lanes": [s.as_dict() for s in slots],
-                }
-            )
-        results.sort(key=lambda r: r["start"])
-        return results
+        self._attr_unique_id = f"{entry.entry_id}_shared_lane_openings"
 
     @property
     def native_value(self):
-        return len(self._grouped())
+        return len(self.coordinator.data.shared_slots)
 
     @property
     def extra_state_attributes(self):
-        data = self.coordinator.data
-        if not data:
-            return {}
+        slots = self.coordinator.data.shared_slots[:MAX_SLOTS_IN_ATTRIBUTES]
         return {
-            "session_valid": data.auth_ok,
-            "slots": self._grouped()[:MAX_SLOTS_IN_ATTRIBUTES],
+            **self._common_attributes(),
+            "party_size": self.coordinator.party_size,
+            "slots": [s.as_dict() for s in slots],
         }
