@@ -1,12 +1,12 @@
-"""Thin client for the EZFacility self-service portal's internal JSON endpoints.
+"""Thin client for the EZFacility self-service portal's public schedule.
 
-This talks to the *same* endpoints your own browser calls when you view the
-Sessions/schedule page while logged in to your gym's self-service portal
-(e.g. https://YOURSUBDOMAIN.ezfacility.com). It does not touch the login form
-or reCAPTCHA at all -- it expects to be handed an already-authenticated
-session cookie (see tools/capture_session.py) and simply re-uses it to poll
-for lap lane availability, exactly like your browser tab would if you left
-it open and hit refresh periodically.
+The portal's Sessions page (e.g. https://YOURSUBDOMAIN.ezfacility.com/sessions)
+is viewable without logging in, and the JSON endpoint it calls to fill the
+calendar (/Sessions/FilterResults) answers anonymous requests too. That's all
+this client uses -- no login, no cookies -- so there's nothing to expire.
+
+Booking still happens in your own browser: sensors expose a link to the
+Sessions page and you log in and book there as usual.
 
 Be a good citizen: don't drop the scan interval below a few minutes. This is
 a small facility's server, not a public API meant for polling.
@@ -15,29 +15,34 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
+from html import unescape
 
 import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
 
-
-class EzFacilityAuthError(Exception):
-    """Raised when the stored session cookie is no longer valid."""
+# <input name="LocationId" type="radio" checked=checked value="16204" > ... Label text </label>
+_LOCATION_RE = re.compile(
+    r'<input[^>]*name="LocationId"[^>]*value="(\d+)"[^>]*>(.*?)</label>',
+    re.DOTALL | re.IGNORECASE,
+)
+_TAG_RE = re.compile(r"<[^>]+>")
 
 
 class EzFacilityRequestError(Exception):
-    """Raised for any other request failure."""
+    """Raised for any request failure."""
 
 
 @dataclass
 class LaneSlot:
     """A single lap-lane time slot as reported by the portal."""
 
+    reservation_id: int
     reservation_type: str  # e.g. "Lap Lane 1"
     resource_name: str  # e.g. "Lane 1"
-    resource_id: int
-    start: dt.datetime
+    start: dt.datetime  # naive, in the facility's local time
     end: dt.datetime
     class_size: int
     current_class_size: int
@@ -68,63 +73,57 @@ class LaneSlot:
         }
 
 
-@dataclass
-class SessionConfig:
-    base_url: str
-    cookie: str
-    client_id: str
-    location_id: str
-    lane_name_filter: str = "Lap Lane"
+def _parse_portal_datetime(value: str) -> dt.datetime:
+    """Parse '2026-12-07T06:15:00.0000000' (.NET's 7-digit fractional seconds)."""
+    return dt.datetime.fromisoformat(value.split(".", 1)[0])
 
 
 class EzFacilityClient:
-    """Minimal client that reuses a captured browser session cookie."""
+    """Minimal anonymous client for one portal."""
 
-    def __init__(self, session: aiohttp.ClientSession, config: SessionConfig) -> None:
+    def __init__(self, session: aiohttp.ClientSession, base_url: str) -> None:
         self._session = session
-        self._config = config
+        self.base_url = base_url.rstrip("/")
 
-    async def async_check_session(self) -> bool:
-        """Return True if the stored cookie still represents a valid login."""
-        url = f"{self._config.base_url}/Login/CheckSession"
-        headers = self._headers()
+    @property
+    def sessions_url(self) -> str:
+        """Page where a person can log in and book."""
+        return f"{self.base_url}/sessions"
+
+    async def async_get_locations(self) -> dict[str, str]:
+        """Return {location_id: name} scraped from the public Sessions page."""
         try:
-            async with self._session.get(url, headers=headers, timeout=15) as resp:
+            async with self._session.get(
+                self.sessions_url,
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
                 if resp.status != 200:
-                    return False
-                text = await resp.text()
-                return text.strip().lower() == "true"
-        except aiohttp.ClientError as err:
+                    raise EzFacilityRequestError(f"HTTP {resp.status}")
+                html = await resp.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise EzFacilityRequestError(str(err)) from err
 
+        return {
+            loc_id: " ".join(unescape(_TAG_RE.sub("", label)).split())
+            for loc_id, label in _LOCATION_RE.findall(html)
+        }
+
     async def async_get_lane_slots(
-        self, start_date: dt.date, end_date: dt.date
+        self,
+        location_id: str,
+        start_date: dt.date,
+        end_date: dt.date,
+        lane_name_filter: str,
     ) -> list[LaneSlot]:
-        """Fetch and filter lap-lane slots for the given date range.
-
-        The portal's FilterResults endpoint appears to accept a date range
-        directly, but to be safe (and match exactly what the browser sends)
-        this walks day by day and merges results.
-        """
-        all_slots: list[LaneSlot] = []
-        current = start_date
-        while current < end_date:
-            day_end = current + dt.timedelta(days=1)
-            slots = await self._async_get_day(current, day_end)
-            all_slots.extend(slots)
-            current = day_end
-        return all_slots
-
-    async def _async_get_day(
-        self, start_date: dt.date, end_date: dt.date
-    ) -> list[LaneSlot]:
-        url = f"{self._config.base_url}/Sessions/FilterResults"
+        """Fetch lap-lane slots for [start_date, end_date) in one request."""
+        url = f"{self.base_url}/Sessions/FilterResults"
         headers = self._headers()
+        headers["X-Requested-With"] = "XMLHttpRequest"
         headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
 
         data = {
-            "ClientId": self._config.client_id,
-            "LocationId": self._config.location_id,
+            "LocationId": location_id,
             "Sunday": "true",
             "Monday": "true",
             "Tuesday": "true",
@@ -134,7 +133,7 @@ class EzFacilityClient:
             "Saturday": "true",
             "StartTime": "12:00 AM",
             "EndTime": "12:00 AM",
-            # NOTE: selecting "all types" (-1) mirrors what the portal sends
+            # "all types" / "all resources" (-1) mirrors what the portal sends
             # by default; we filter down to lap lanes client-side below.
             "ReservationTypes[0].Selected": "true",
             "ReservationTypes[0].Id": "-1",
@@ -146,28 +145,26 @@ class EzFacilityClient:
 
         try:
             async with self._session.post(
-                url, headers=headers, data=data, timeout=20
+                url,
+                headers=headers,
+                data=data,
+                timeout=aiohttp.ClientTimeout(total=30),
+                allow_redirects=False,
             ) as resp:
-                if resp.status in (401, 403):
-                    raise EzFacilityAuthError("Session cookie rejected")
+                # The portal answers bad requests with a 302 to its error page
                 if resp.status != 200:
                     raise EzFacilityRequestError(f"HTTP {resp.status}")
-
-                content_type = resp.headers.get("Content-Type", "")
-                if "json" not in content_type:
-                    # Portal redirected us to an HTML login page -> cookie is dead
-                    raise EzFacilityAuthError(
-                        "Got non-JSON response; session likely expired"
-                    )
-
+                if "json" not in resp.headers.get("Content-Type", ""):
+                    raise EzFacilityRequestError("Portal returned a non-JSON response")
                 payload = await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise EzFacilityRequestError(str(err)) from err
 
-        return self._parse_slots(payload)
+        return self._parse_slots(payload, lane_name_filter)
 
-    def _parse_slots(self, payload: list[dict]) -> list[LaneSlot]:
-        name_filter = self._config.lane_name_filter.lower()
+    @staticmethod
+    def _parse_slots(payload: list[dict], lane_name_filter: str) -> list[LaneSlot]:
+        name_filter = lane_name_filter.lower()
         slots: list[LaneSlot] = []
         for item in payload:
             reservation_type = item.get("reservationType") or ""
@@ -176,11 +173,11 @@ class EzFacilityClient:
             try:
                 slots.append(
                     LaneSlot(
+                        reservation_id=int(item.get("id", 0)),
                         reservation_type=reservation_type,
-                        resource_name=item.get("resourceName", reservation_type),
-                        resource_id=item.get("resourceId", 0),
-                        start=dt.datetime.fromisoformat(item["start"]),
-                        end=dt.datetime.fromisoformat(item["end"]),
+                        resource_name=item.get("resourceName") or reservation_type,
+                        start=_parse_portal_datetime(item["start"]),
+                        end=_parse_portal_datetime(item["end"]),
                         class_size=int(item.get("classSize", 0)),
                         current_class_size=int(item.get("currentClassSize", 0)),
                         is_adjacent_non_bookable=bool(
@@ -189,17 +186,15 @@ class EzFacilityClient:
                         is_booking_type=bool(item.get("isBookingType", True)),
                     )
                 )
-            except (KeyError, ValueError) as err:
+            except (KeyError, ValueError, TypeError) as err:
                 _LOGGER.debug("Skipping malformed slot entry %s: %s", item, err)
         return slots
 
     def _headers(self) -> dict:
         return {
             "Accept": "*/*",
-            "X-Requested-With": "XMLHttpRequest",
-            "Cookie": self._config.cookie,
-            "Referer": f"{self._config.base_url}/Sessions",
-            "Origin": self._config.base_url,
+            "Referer": self.sessions_url,
+            "Origin": self.base_url,
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"

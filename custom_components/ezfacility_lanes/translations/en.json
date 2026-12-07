@@ -3,29 +3,25 @@
     "step": {
       "user": {
         "title": "Connect to EZFacility",
-        "description": "Paste the values captured from tools/capture_session.py. This does not log you in \u2014 it reuses a session cookie you already created by logging in normally.",
+        "description": "Reads your facility's public Sessions schedule. No login needed — you'll book in your own browser.",
         "data": {
-          "base_url": "Portal base URL (e.g. https://yourgym.ezfacility.com)",
-          "cookie": "Session cookie string",
-          "client_id": "Client ID (from the capture output)",
-          "location_id": "Location ID (from the capture output)",
+          "base_url": "Portal base URL",
           "lane_name_filter": "Text that identifies lap lane reservation types"
         }
       },
-      "reauth_confirm": {
-        "title": "Session expired",
-        "description": "Your EZFacility session cookie is no longer valid. Re-run tools/capture_session.py, log in normally, and paste the new cookie value below.",
+      "location": {
+        "title": "Choose location",
         "data": {
-          "cookie": "New session cookie string"
+          "location_id": "Location"
         }
       }
     },
     "error": {
-      "invalid_auth": "That cookie isn't valid or has expired. Re-run the capture tool and try again.",
-      "cannot_connect": "Couldn't reach the portal. Check the base URL."
+      "cannot_connect": "Couldn't reach the portal. Check the base URL.",
+      "no_locations": "Reached the URL, but it doesn't look like an EZFacility Sessions page."
     },
     "abort": {
-      "reauth_successful": "Session refreshed successfully."
+      "already_configured": "This location is already set up."
     }
   },
   "options": {
@@ -33,8 +29,9 @@
       "init": {
         "data": {
           "lookahead_days": "Days ahead to check",
+          "party_size": "People sharing one lane",
           "lane_name_filter": "Text that identifies lap lane reservation types",
-          "scan_interval_minutes": "Minutes between checks (min 5 \u2014 be polite to their server)"
+          "scan_interval_minutes": "Minutes between checks (min 5 — be polite to their server)"
         }
       }
     }
